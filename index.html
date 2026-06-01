@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ボロノイ点描 — アプリ工場 #198</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: -apple-system, "Hiragino Sans", "Yu Gothic", sans-serif; }
+  canvas { display: block; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); cursor: crosshair; touch-action: none; }
+  input[type="range"] { accent-color: #f472b6; }
+</style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-rose-950 via-slate-900 to-purple-950 text-rose-50">
+
+<header class="text-center py-8 px-4">
+  <h1 class="text-4xl md:text-5xl font-bold mb-3 drop-shadow-lg">🎨 ボロノイ点描</h1>
+  <p class="text-rose-200 text-lg">クリックで点を打つほど、画面が分割される</p>
+  <div class="mt-2 inline-block text-xs bg-white/15 px-3 py-1 rounded-full">アプリ工場 #198</div>
+</header>
+
+<main class="max-w-5xl mx-auto px-4 py-4">
+  <div class="grid md:grid-cols-[600px_1fr] gap-6">
+    <section class="flex flex-col items-center">
+      <canvas id="cv" width="600" height="600" aria-label="ボロノイ図描画。クリックで点を追加、ドラッグで点を移動"></canvas>
+      <div class="mt-2 text-sm text-rose-200">点数: <span id="count" class="font-mono text-rose-300">0</span></div>
+      <div class="mt-3 flex flex-wrap gap-2 justify-center">
+        <button id="auto" class="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg shadow" aria-label="自動50点配置">✨ 自動 50 点</button>
+        <button id="clear" class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg shadow" aria-label="クリア">🗑 クリア</button>
+      </div>
+    </section>
+
+    <aside class="space-y-4">
+      <div class="bg-slate-800/70 backdrop-blur rounded-2xl shadow-xl p-5">
+        <h2 class="text-lg font-bold mb-3">⚙️ オプション</h2>
+        <label class="flex items-center gap-2 mb-3 text-sm">
+          <input id="showPoints" type="checkbox" checked class="w-4 h-4 accent-rose-500" aria-label="点を表示">
+          点を表示
+        </label>
+        <label class="flex items-center gap-2 mb-3 text-sm">
+          <input id="showEdges" type="checkbox" checked class="w-4 h-4 accent-rose-500" aria-label="境界線を表示">
+          境界線を表示
+        </label>
+        <label class="block mb-3 text-sm">
+          点サイズ: <span id="psVal" class="font-mono text-rose-300">4</span>
+          <input id="ps" type="range" min="1" max="10" step="1" value="4" class="w-full" aria-label="点サイズ">
+        </label>
+      </div>
+
+      <div class="bg-slate-800/70 backdrop-blur rounded-2xl shadow-xl p-5">
+        <h2 class="text-lg font-bold mb-3">🎨 配色プリセット</h2>
+        <div class="grid grid-cols-1 gap-2" id="presets"></div>
+      </div>
+
+      <div class="bg-slate-800/70 backdrop-blur rounded-2xl shadow-xl p-4 text-xs text-rose-100/80">
+        <p>各ピクセルが最近傍の点に着色される（ユークリッド距離）。ドラッグで点を移動、ダブルクリックで点を削除。</p>
+      </div>
+    </aside>
+  </div>
+</main>
+
+<footer class="text-center text-rose-100/60 text-sm py-8">アプリ工場 #198 · MIT License</footer>
+
+<script>
+(() => {
+  const STORAGE_KEY = 'app-factory-voronoi-pointillism-v1';
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  if (!ctx) return;
+  const W = cv.width, H = cv.height;
+
+  const PRESETS = [
+    { name: '🌸 パステル', sat: 60, light: 75 },
+    { name: '🌃 ネオン', sat: 95, light: 55 },
+    { name: '🌍 大地', sat: 35, light: 50 },
+    { name: '⚫ モノクロ', sat: 0, light: 60 }
+  ];
+
+  const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+  let points = saved.points ?? []; // {x, y, h} normalized hue (0-360)
+  let showPoints = saved.showPoints ?? true;
+  let showEdges = saved.showEdges ?? true;
+  let pointSize = saved.pointSize ?? 4;
+  let presetIdx = saved.presetIdx ?? 0;
+
+  const $ = (id) => document.getElementById(id);
+  const psEl = $('ps'), psVal = $('psVal'), countEl = $('count');
+  const spEl = $('showPoints'), seEl = $('showEdges');
+
+  psEl.value = pointSize;
+  spEl.checked = showPoints;
+  seEl.checked = showEdges;
+  psVal.textContent = pointSize;
+
+  function save() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ points, showPoints, showEdges, pointSize, presetIdx }));
+  }
+
+  function colorFor(p) {
+    const pre = PRESETS[presetIdx];
+    return `hsl(${p.h}, ${pre.sat}%, ${pre.light}%)`;
+  }
+  function colorRGB(p) {
+    const pre = PRESETS[presetIdx];
+    return hslToRgb(p.h / 360, pre.sat / 100, pre.light / 100);
+  }
+  function hslToRgb(h, s, l) {
+    let r, g, b;
+    if (s === 0) { r = g = b = l; }
+    else {
+      const hue2rgb = (p, q, t) => {
+        if (t < 0) t += 1; if (t > 1) t -= 1;
+        if (t < 1/6) return p + (q - p) * 6 * t;
+        if (t < 1/2) return q;
+        if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+        return p;
+      };
+      const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+      const p = 2 * l - q;
+      r = hue2rgb(p, q, h + 1/3);
+      g = hue2rgb(p, q, h);
+      b = hue2rgb(p, q, h - 1/3);
+    }
+    return [Math.round(r * 255), Math.round(g * 255), Math.round(b * 255)];
+  }
+
+  // Down-sample grid for speed. 2x downscale = 300x300 grid.
+  const STEP = 2;
+
+  function render() {
+    countEl.textContent = points.length;
+    if (points.length === 0) {
+      ctx.fillStyle = '#1e1b2e';
+      ctx.fillRect(0, 0, W, H);
+      save();
+      return;
+    }
+    const colors = points.map(colorRGB);
+    const img = ctx.createImageData(W, H);
+    const data = img.data;
+    // Compute owner for grid cells, then fill blocks
+    const gridW = Math.ceil(W / STEP), gridH = Math.ceil(H / STEP);
+    const owners = new Uint16Array(gridW * gridH);
+    for (let gy = 0; gy < gridH; gy++) {
+      const py = gy * STEP + STEP / 2;
+      for (let gx = 0; gx < gridW; gx++) {
+        const px = gx * STEP + STEP / 2;
+        let best = 0, bestD = Infinity;
+        for (let i = 0; i < points.length; i++) {
+          const dx = points[i].x - px, dy = points[i].y - py;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        owners[gy * gridW + gx] = best;
+      }
+    }
+    // Write to imageData with edges detection
+    for (let y = 0; y < H; y++) {
+      const gy = (y / STEP) | 0;
+      for (let x = 0; x < W; x++) {
+        const gx = (x / STEP) | 0;
+        const owner = owners[gy * gridW + gx];
+        let edge = false;
+        if (showEdges) {
+          // check right/down neighbor
+          if (gx + 1 < gridW && owners[gy * gridW + gx + 1] !== owner) edge = true;
+          else if (gy + 1 < gridH && owners[(gy + 1) * gridW + gx] !== owner) edge = true;
+        }
+        const c = edge ? [12, 12, 20] : colors[owner];
+        const idx = (y * W + x) * 4;
+        data[idx] = c[0]; data[idx+1] = c[1]; data[idx+2] = c[2]; data[idx+3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    if (showPoints) {
+      ctx.fillStyle = '#fff';
+      ctx.strokeStyle = '#000';
+      ctx.lineWidth = 1;
+      for (const p of points) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, pointSize, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    save();
+  }
+
+  function getEventXY(e) {
+    const rect = cv.getBoundingClientRect();
+    const t = e.touches ? e.touches[0] : e;
+    const x = (t.clientX - rect.left) * (W / rect.width);
+    const y = (t.clientY - rect.top) * (H / rect.height);
+    return { x, y };
+  }
+  function findPointAt(x, y, radius = 12) {
+    let best = -1, bestD = radius * radius;
+    for (let i = 0; i < points.length; i++) {
+      const dx = points[i].x - x, dy = points[i].y - y;
+      const d = dx * dx + dy * dy;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  let dragIdx = -1;
+  let dragStarted = false;
+  let pressXY = null;
+
+  cv.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    cv.setPointerCapture(e.pointerId);
+    const { x, y } = getEventXY(e);
+    pressXY = { x, y };
+    dragIdx = findPointAt(x, y);
+    dragStarted = false;
+  });
+  cv.addEventListener('pointermove', (e) => {
+    if (dragIdx < 0 || !pressXY) return;
+    const { x, y } = getEventXY(e);
+    const dx = x - pressXY.x, dy = y - pressXY.y;
+    if (!dragStarted && dx * dx + dy * dy > 9) dragStarted = true;
+    if (dragStarted) {
+      points[dragIdx].x = Math.max(0, Math.min(W, x));
+      points[dragIdx].y = Math.max(0, Math.min(H, y));
+      render();
+    }
+  });
+  cv.addEventListener('pointerup', (e) => {
+    if (!pressXY) return;
+    const { x, y } = getEventXY(e);
+    if (!dragStarted) {
+      if (dragIdx >= 0) {
+        // click-on-point: leave it; or could delete. We'll keep simple: do nothing.
+      } else {
+        // new point
+        points.push({ x, y, h: Math.random() * 360 });
+        render();
+      }
+    }
+    dragIdx = -1;
+    dragStarted = false;
+    pressXY = null;
+  });
+  cv.addEventListener('dblclick', (e) => {
+    const { x, y } = getEventXY(e);
+    const idx = findPointAt(x, y);
+    if (idx >= 0) { points.splice(idx, 1); render(); }
+  });
+
+  $('auto').addEventListener('click', () => {
+    for (let i = 0; i < 50; i++) {
+      points.push({ x: Math.random() * W, y: Math.random() * H, h: Math.random() * 360 });
+    }
+    render();
+  });
+  $('clear').addEventListener('click', () => { points = []; render(); });
+  psEl.addEventListener('input', () => { pointSize = +psEl.value; psVal.textContent = pointSize; render(); });
+  spEl.addEventListener('change', () => { showPoints = spEl.checked; render(); });
+  seEl.addEventListener('change', () => { showEdges = seEl.checked; render(); });
+
+  const presetsEl = $('presets');
+  function updatePresetButtons() {
+    [...presetsEl.children].forEach((b, i) => {
+      b.className = 'text-left px-3 py-2 rounded-lg font-bold text-sm transition ' +
+        (i === presetIdx ? 'bg-rose-500 text-white' : 'bg-slate-700 hover:bg-rose-700 text-rose-100');
+    });
+  }
+  PRESETS.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.textContent = p.name;
+    b.setAttribute('aria-label', `配色: ${p.name}`);
+    b.addEventListener('click', () => {
+      presetIdx = i;
+      updatePresetButtons();
+      render();
+    });
+    presetsEl.appendChild(b);
+  });
+  updatePresetButtons();
+  render();
+})();
+</script>
+</body>
+</html>
